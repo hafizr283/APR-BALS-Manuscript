@@ -41,7 +41,7 @@ Fig.~\ref{fig:framework} shows the whole pipeline. Preprocessing happens once in
 \begin{figure}[!t]
 \centering
 \includegraphics[width=\columnwidth]{figures/fig31_framework.pdf}
-\caption{Overall framework of APR-BALS. The momentum extrapolation step belongs to the shipped recipe (Section~\ref{ssec:momentum}); the two-leg comparison harness of Section~\ref{sec:eval} omits it so that both precision legs share one trajectory.}
+\caption{Overall framework of APR-BALS. The momentum extrapolation step belongs to the shipped recipe (Section~\ref{ssec:momentum}); the two-leg comparison harness of Section~\ref{sec:eval} omits it so that both precision legs share one trajectory. To produce the baseline run, a zeroed density array is uploaded so that every tile takes the scalar FP32 path; everything else is identical.}
 \label{fig:framework}
 \end{figure}
 
@@ -193,7 +193,7 @@ Three provisions keep the pipeline lean. Zero-initialization is applied only to 
 \begin{figure}[!t]
 \centering
 \includegraphics[width=\columnwidth]{figures/fig36_pipeline.pdf}
-\caption{Entity-batched dual-stream execution pipeline.}
+\caption{Entity-batched dual-stream execution pipeline. Events enforce the two true dependencies: a batch's solve waits on its accumulation, and buffer reuse waits on the solve that last read it. The schedule is bit-identical to serial execution.}
 \label{fig:pipeline}
 \end{figure}
 
