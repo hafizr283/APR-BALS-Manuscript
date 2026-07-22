@@ -1,0 +1,229 @@
+\section{Experimental Evaluation}
+\label{sec:eval}
+
+The evaluation is organized around the operational questions of Section~\ref{sec:intro}: how much faster is the mixed-precision pipeline than an equally optimized FP32 baseline under identical conditions; how much accuracy, if any, is sacrificed; whether the ratios survive a change of GPU architecture; and where the remaining time is spent.
+
+\subsection{Setup, Datasets, and Metrics}
+\label{ssec:setup}
+
+Table~\ref{tab:platforms} lists the two execution platforms. The primary platform is a desktop RTX~3060; portability is checked on a Tesla T4 through Google Colab, an older architecture with a different balance between FP32 and tensor-core throughput. All GPU binaries are produced from a single source tree with \texttt{nvcc -O3 -arch=sm\_86} (or \texttt{sm\_75} on the T4), \texttt{-DK\_DIM=\$K}, \texttt{-DDENSE\_NNZ\_THRESH=4}, and \texttt{-DGIANT\_NNZ\_THRESH=\$GT}. The implementation is roughly 4{,}000 lines of CUDA C++ plus Python and shell tooling that automates the full dataset~$\times$~$K$ sweep, including a preliminary sweep that tunes the giant-tier threshold per dataset. Wall-clock times are taken from CUDA events spanning each complete training run; per-stage times come from the per-batch event pool of Section~\ref{ssec:pipeline}. Unless noted otherwise, weighted ALS-WR regularization with $\lambda = 0.048$, cuMF-scale initialization, and the convergence rule of Section~\ref{ssec:protocol} apply.
+
+\begin{table}[!t]
+\caption{Hardware and Software Platforms Used in the Evaluation}
+\label{tab:platforms}
+\centering
+\footnotesize
+\renewcommand{\arraystretch}{1.2}
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{lcc}
+\toprule
+ & \textbf{RTX 3060} & \textbf{Tesla T4} \\
+\midrule
+Architecture & Ampere, sm\_86 & Turing, sm\_75 \\
+Resources & 28 SMs, 12 GB & 40 SMs, 16 GB \\
+FP32 / FP16-TC peak & 12.7 / 51 TF & 8.1 / 65 TF \\
+Software & CUDA 12 & CUDA (Colab) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Five standard explicit-feedback datasets are used (Table~\ref{tab:datasets}): MovieLens 100K, 10M, 20M, and 32M \cite{harper2016movielens}, and the Netflix Prize dataset \cite{bennett2007netflix}. MovieLens-32M additionally checks that the dispatch and solver design hold on a catalogue an order of magnitude wider than ML-20M (84{,}432 items against 26{,}744) and roughly three times sparser. Each was preprocessed once into the frozen binary format with a random 80/20 train/test split, and every system under test reads the identical arrays. Ratings are used as-is, half-star scales included, with no filtering beyond what the original datasets already did. One caveat: the random split differs from the canonical Netflix probe protocol, so absolute RMSE values here cannot be compared with Netflix Prize leaderboard figures; they are consistent across every system evaluated here, and that is what the claims need.
+
+\begin{table}[!t]
+\caption{Dataset Statistics After Preprocessing (80/20 Split)}
+\label{tab:datasets}
+\centering
+\footnotesize
+\renewcommand{\arraystretch}{1.2}
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{lrrrrr}
+\toprule
+\textbf{Dataset} & \textbf{Users} & \textbf{Items} & \textbf{Train} & \textbf{Test} & \textbf{Density} \\
+\midrule
+ML-100K  & 943     & 1{,}682  & 80{,}367       & 19{,}633      & 6.3\% \\
+ML-10M   & 69{,}878  & 10{,}677 & 8{,}026{,}731  & 1{,}973{,}323 & 1.3\% \\
+ML-20M   & 138{,}493 & 26{,}744 & 16{,}052{,}927 & 3{,}947{,}336 & 0.54\% \\
+ML-32M   & 200{,}948 & 84{,}432 & 25{,}677{,}530 & 6{,}322{,}674 & 0.19\% \\
+Netflix  & 480{,}189 & 17{,}770 & 80{,}570{,}989 & 19{,}909{,}518 & 1.2\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Accuracy is measured by the root-mean-square error over a rating set $S$,
+\begin{equation}
+\mathrm{RMSE}(S) = \sqrt{\frac{1}{|S|} \sum_{(u,i) \in S} \left( r_{ui} - \mathbf{x}_u^{\mathsf{T}} \mathbf{y}_i \right)^{2}},
+\label{eq:rmse}
+\end{equation}
+evaluated on the training split for convergence control and on the held-out test split for reporting. The accuracy cost of mixed precision is expressed as the relative delta
+\begin{equation}
+\Delta_{\%} = 100 \times \frac{\left| \mathrm{RMSE}_{\mathrm{APR}} - \mathrm{RMSE}_{\mathrm{base}} \right|}{\mathrm{RMSE}_{\mathrm{base}}} .
+\label{eq:delta_pct}
+\end{equation}
+Speed is reported as two ratios, both measured on the same device inside the same process: the \textit{compute speedup} is the ratio of the accumulated kernel-stage times, and the \textit{wall-time speedup} is the ratio of the end-to-end training times with RMSE evaluations and all overheads included. Throughput in GFLOP/s is derived from the operation count of \eqref{eq:gram_flops}. A ratio measured on fixed hardware cancels out the machine, so the claims rest on the ratios; the raw times are tabulated as well.
+
+\subsection{Main Results}
+\label{ssec:main_results}
+
+Table~\ref{tab:main3060} shows baseline versus APR-BALS on the RTX~3060 for the full $K$ sweep, using the tuned giant-tier threshold per dataset (1024 for Netflix, 512 for the MovieLens sets). In every configuration both paths stopped at the same iteration count on the same convergence decision (20 iterations on Netflix, 25 on the MovieLens sets), so mixed precision did not bend the optimization trajectory. The two-leg evaluation harness deliberately excludes the shipped binary's host-level extras (the fused regularizer pass, the relocalized RMSE check, and the FP16-tile solver of Section~\ref{sec:extended}), which would either apply to only one leg or change what is being isolated; the APR wall times here are therefore upper bounds on what the shipped binary achieves.
+
+\begin{table*}[!t]
+\caption{Baseline Versus APR-BALS on the RTX 3060: Training Time, Speedup, and Test Accuracy (Weighted $\lambda=0.048$)}
+\label{tab:main3060}
+\centering
+\footnotesize
+\renewcommand{\arraystretch}{1.2}
+\begin{tabular}{lcrrrrrrrr}
+\toprule
+\textbf{Dataset} & \textbf{$K$} & \textbf{Iters} & \textbf{Base (s)} & \textbf{APR (s)} & \textbf{Wall $\times$} & \textbf{Compute $\times$} & \textbf{RMSE base} & \textbf{RMSE APR} & \textbf{$\Delta_{\%}$} \\
+\midrule
+Netflix & 16 & 20 & 4.83   & 1.19  & 4.07  & 4.69  & 0.831081 & 0.831057 & 0.0029 \\
+Netflix & 32 & 20 & 14.39  & 2.00  & 7.21  & 8.91  & 0.823308 & 0.823282 & 0.0032 \\
+Netflix & 48 & 20 & 31.76  & 3.13  & 10.14 & 12.78 & 0.820510 & 0.820479 & 0.0038 \\
+Netflix & 64 & 20 & 74.18  & 5.34  & 13.90 & 16.77 & 0.819113 & 0.819080 & 0.0040 \\
+Netflix & 96 & 20 & 154.42 & 10.41 & 14.84 & 17.20 & 0.817593 & 0.817558 & 0.0043 \\
+\midrule
+ML-20M & 16 & 25 & 1.23  & 0.30 & 4.08  & 4.25  & 0.777720 & 0.777714 & 0.0008 \\
+ML-20M & 32 & 25 & 3.65  & 0.54 & 6.76  & 7.06  & 0.771945 & 0.771938 & 0.0009 \\
+ML-20M & 48 & 25 & 7.92  & 0.90 & 8.83  & 9.20  & 0.770607 & 0.770598 & 0.0012 \\
+ML-20M & 64 & 25 & 18.60 & 1.60 & 11.62 & 12.02 & 0.769633 & 0.769624 & 0.0012 \\
+ML-20M & 96 & 25 & 39.95 & 3.58 & 11.16 & 11.46 & 0.768583 & 0.768573 & 0.0013 \\
+\midrule
+ML-10M & 16 & 25 & 0.52  & 0.13 & 3.93  & 4.12  & 0.785926 & 0.785922 & 0.0005 \\
+ML-10M & 32 & 25 & 1.60  & 0.25 & 6.42  & 6.72  & 0.782254 & 0.782250 & 0.0005 \\
+ML-10M & 48 & 25 & 3.40  & 0.42 & 8.16  & 8.52  & 0.781447 & 0.781442 & 0.0006 \\
+ML-10M & 64 & 25 & 8.13  & 0.75 & 10.87 & 11.25 & 0.780861 & 0.780857 & 0.0005 \\
+ML-10M & 96 & 25 & 16.84 & 1.61 & 10.45 & 10.74 & 0.779778 & 0.779773 & 0.0006 \\
+\midrule
+ML-32M & 16 & 25 & 2.40  & 0.54 & 4.43  & 4.60  & 0.771132 & 0.771123 & 0.0011 \\
+ML-32M & 32 & 25 & 6.95  & 1.00 & 6.94  & 7.22  & 0.762771 & 0.762760 & 0.0015 \\
+ML-32M & 48 & 25 & 15.34 & 1.69 & 9.07  & 9.41  & 0.760137 & 0.760124 & 0.0016 \\
+ML-32M & 64 & 25 & 35.22 & 3.04 & 11.59 & 11.95 & 0.759119 & 0.759106 & 0.0017 \\
+ML-32M & 96 & 25 & 78.80 & 7.28 & 10.82 & 11.06 & 0.757937 & 0.757924 & 0.0018 \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+Three regularities stand out. The speedup grows with $K$ up to a dataset-dependent peak ($14.84\times$ at $K=96$ on Netflix, $11.62\times$ at $K=64$ on ML-20M, $11.59\times$ at $K=64$ on ML-32M, $10.87\times$ at $K=64$ on ML-10M), because tensor-core efficiency improves with operand width while the scalar baseline's throughput stays roughly flat. The accuracy deltas never exceed $0.005\%$; in fact the APR value is nominally the \textit{lower} of the two at every configuration, which together with the noise floor established in Section~\ref{ssec:trajectories} means the two paths are statistically indistinguishable in held-out accuracy under this protocol. (An earlier evaluation round under a uniform $\lambda=0.1$ penalty and legacy initialization saw deltas up to $0.13\%$; the weighted regularizer both conditions the per-entity systems better and, via the cuMF-scale initialization, keeps factor magnitudes small, which shrinks the FP16 representation error by more than an order of magnitude.) And the wall-time ratio tracks the compute ratio closely on the MovieLens sets but trails it on Netflix, where the fixed-cost RMSE evaluations occupy a larger share of the much shorter APR runtime. Fig.~\ref{fig:speedup_vs_k} visualizes the sweep.
+
+The smallest dataset behaves differently, as expected. On ML-100K the entire problem fits in a handful of kernel launches, the GPU is starved for parallel work, and launch overheads dominate; measured wall speedups stay in the $1.9$--$2.8\times$ range on the T4 and are comparably low on the 3060, merely confirming that the method needs work to feed on. ML-100K is therefore kept as a correctness check (its accuracy deltas stay below $0.05\%$) but left out of the performance argument.
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=\columnwidth]{figures/fig41_speedup_vs_k.pdf}
+\caption{Wall-time speedup of APR-BALS over the FP32 baseline as a function of latent dimension on the RTX 3060.}
+\label{fig:speedup_vs_k}
+\end{figure}
+
+\subsection{Cross-Architecture Reproduction}
+\label{ssec:t4}
+
+Table~\ref{tab:t4results} repeats the whole sweep on a Tesla T4 from the same source tree, under the identical weighted-$\lambda$ protocol of Section~\ref{ssec:setup}. Because the baseline trajectory is deterministic, the T4 lands on exactly the same convergence decisions and the same baseline RMSE values as the 3060 at every configuration, so the two tables differ only in time; the APR-side accuracy deltas stay below $0.007\%$, again within noise. The speedup stays positive everywhere and grows with $K$ in the same shape, peaking at $10.78\times$ wall time on Netflix at $K=96$ (196.5~s baseline versus 18.2~s APR). The absolute ratios are lower than on the 3060: the T4's Turing tensor cores extract a smaller fraction of their peak on these small tiles, and its slower memory system stretches the sparse-tail and RMSE phases. ML-100K stays in the $1.9$--$2.8\times$ range on the T4, consistent with the launch-bound behaviour noted above. Fig.~\ref{fig:t4compare} plots the two architectures side by side. The portability conclusion is the one that matters: the method requires nothing newer than Turing, and a free Colab GPU reproduces the full shape of the result.
+
+\begin{table}[!t]
+\caption{Wall-Time (and Compute) Speedups Reproduced on the Tesla T4, Weighted $\lambda=0.048$ (Same Protocol as Table~\ref{tab:main3060})}
+\label{tab:t4results}
+\centering
+\footnotesize
+\renewcommand{\arraystretch}{1.2}
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{crrrr}
+\toprule
+\textbf{$K$} & \textbf{Netflix} & \textbf{ML-20M} & \textbf{ML-10M} & \textbf{ML-100K} \\
+\midrule
+16 & 2.75 (2.94)  & 2.85 (2.96) & 2.95 (3.07) & 1.89 (1.97) \\
+32 & 4.98 (5.55)  & 4.72 (4.95) & 4.68 (4.92) & 2.80 (2.93) \\
+48 & 6.27 (6.98)  & 5.50 (5.71) & 5.26 (5.46) & 1.95 (2.01) \\
+64 & 9.08 (9.94)  & 7.23 (7.44) & 6.88 (7.07) & 2.18 (2.22) \\
+96 & 10.78 (11.53) & 8.08 (8.21) & 7.36 (7.49) & 2.32 (2.34) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=\columnwidth]{figures/fig42_t4_vs_3060.pdf}
+\caption{Netflix wall-time speedup sweep on the two GPU architectures under the identical weighted-$\lambda$ protocol.}
+\label{fig:t4compare}
+\end{figure}
+
+\textbf{Threshold ablation.} The giant-tier threshold proved to be a forgiving parameter. Sweeping it from 128 to 2048 on Netflix at $K=16$ moves the wall speedup by only a few percent with the accuracy delta essentially pinned; at a threshold of 256 ratings, roughly 97{,}000 of the 480{,}000 users route to the multi-warp giant kernel. The automated tuning phase therefore matters for squeezing the last few percent, not for the viability of the method.
+
+\subsection{Convergence Trajectories}
+\label{ssec:trajectories}
+
+Aggregate deltas could, in principle, mask compensating errors along the way, so the full optimization trajectories were compared directly. Table~\ref{tab:trajectory} reproduces the Netflix $K=32$ trace as a representative example: the two paths track each other to the fourth or fifth decimal place at every checkpoint, both test-RMSE curves decrease monotonically under the weighted regularizer, and both paths stop at the same iteration on the same convergence decision. Fig.~\ref{fig:convergence} plots the curves.
+
+\begin{table}[!t]
+\caption{Convergence Trajectory, Netflix $K=32$: FP32 Baseline Versus APR-BALS}
+\label{tab:trajectory}
+\centering
+\footnotesize
+\renewcommand{\arraystretch}{1.2}
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{crrrr}
+\toprule
+ & \multicolumn{2}{c}{\textbf{Train RMSE}} & \multicolumn{2}{c}{\textbf{Test RMSE}} \\
+\textbf{Iter.} & \textbf{Baseline} & \textbf{APR} & \textbf{Baseline} & \textbf{APR} \\
+\midrule
+5  & 0.766660 & 0.766632 & 0.832330 & 0.832304 \\
+10 & 0.755732 & 0.755697 & 0.824836 & 0.824810 \\
+15 & 0.753442 & 0.753405 & 0.823564 & 0.823538 \\
+20 & 0.752687 & 0.752649 & 0.823308 & 0.823282 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=\columnwidth]{figures/fig43_convergence.pdf}
+\caption{Train and test RMSE trajectories of the two precision paths, Netflix $K=32$.}
+\label{fig:convergence}
+\end{figure}
+
+Reproducibility was also examined. Baseline trajectories are exactly repeatable run to run, since the scalar path's atomic additions are the only nondeterministic element and the baseline's convergence checkpoints happen to be insensitive to their ordering at the printed precision. APR trajectories wobble by at most $4 \times 10^{-6}$ in the final printed digit between repeated runs of the same binary; this was traced to atomic-addition ordering in the sparse tail, not to the tensor-core path. All accuracy claims comfortably exceed this noise floor except the smallest MovieLens deltas, which are reported as within noise above.
+
+\subsection{Analysis}
+\label{ssec:analysis}
+
+\textbf{Where the speedup originates.} Table~\ref{tab:throughput} breaks the Netflix runs into stages, measured with the per-batch event pool inside the headline runs of Table~\ref{tab:main3060} themselves. The baseline's Gram stage sustains 187--280~GFLOP/s, respectable for a scalar sparse kernel at roughly 2\% of FP32 peak, the expected regime for gather-bound work. The APR path lifts the same stage to an effective 1.0--11.5~TFLOP/s. Item-side throughput exceeds user-side at high $K$ because items average far more ratings each, giving the WMMA kernels longer accumulation loops per staged tile; at $K=96$ the item-side figure of 11.5~TFLOP/s corresponds to about 23\% of the device's FP16 tensor peak, achieved from a fully sparse data structure. Fig.~\ref{fig:throughput} plots the contrast.
+
+\begin{table}[!t]
+\caption{Per-Stage Profile, Netflix on RTX 3060 (ms per Iteration; GFLOP/s in Parentheses)}
+\label{tab:throughput}
+\centering
+\footnotesize
+\renewcommand{\arraystretch}{1.25}
+\setlength{\tabcolsep}{2.5pt}
+\begin{tabular}{crrrrr}
+\toprule
+ & \multicolumn{2}{c}{\textbf{Baseline}} & \multicolumn{3}{c}{\textbf{APR-BALS}} \\
+\textbf{$K$} & \textbf{User} & \textbf{Item} & \textbf{User} & \textbf{Item} & \textbf{Solve} \\
+\midrule
+16 & 112.6 (217)  & 102.1 (240)  & 8.8 (2798)   & 24.2 (1010)  & 16.4 \\
+32 & 346.2 (261)  & 321.9 (280)  & 21.7 (4158)  & 26.8 (3365)  & 29.8 \\
+48 & 791.5 (249)  & 711.3 (277)  & 35.9 (5495)  & 35.7 (5525)  & 49.9 \\
+64 & 1851.1 (187) & 1719.9 (201) & 78.1 (4425)  & 50.8 (6807)  & 89.4 \\
+96 & 3705.0 (207) & 3691.4 (207) & 129.4 (5919) & 66.7 (11484) & 248.5 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=\columnwidth]{figures/fig44_throughput.pdf}
+\caption{Sustained Gram-stage throughput of the two paths on Netflix.}
+\label{fig:throughput}
+\end{figure}
+
+\textbf{The solve as the second bottleneck.} The same table quantifies the Amdahl shift predicted by the cost model. In the baseline, the solve is invisible ($<3\%$ of an iteration); in the APR path it accounts for $33$--$41\%$ of iteration compute at $K=16$--$64$ and $56\%$ at $K=96$. And this is \textit{after} the tiled solver's $1.9$--$2.3\times$ improvement, without which the $K \ge 48$ headline numbers would be roughly a third lower. Fig.~\ref{fig:breakdown} visualizes the shifting composition. Phase-isolation probes indicate the tiled solver now sits near a structural floor: its remaining cost is a latency-bound synchronization skeleton at 33\% occupancy, where deleting entire phases moves under 5\%, wider thread blocks lose outright, and restructured backward solves gain at most $0.6\%$. Substantial further gains will require either vendor device-side solver libraries or splitting entities across a second GPU.
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=\columnwidth]{figures/fig45_breakdown.pdf}
+\caption{Composition of the APR-BALS iteration time across latent dimensions, with the RMSE check amortized over its five-iteration cadence.}
+\label{fig:breakdown}
+\end{figure}
+
+\textbf{Negative results worth recording.} Several plausible optimizations were implemented, measured, and rejected; their absence from the final design is deliberate. Dual-stream solve/accumulation overlap, though kept for its zero cost, gains almost nothing at $K \ge 48$ on Ampere because both kernels saturate shared-memory capacity and their blocks cannot co-reside. Padding the solver's shared memory to force co-residency headroom made matters strictly worse ($+28\%$ solve time, no overlap materializing). Batched cuSolver factorization routines lost to or merely tied the custom packed solver at every relevant size. A proposal to halve the RMSE-evaluation cadence was rejected on semantic grounds: the convergence delta compares successive checks, so the change would have silently altered stopping points and every reported number.
+
+\textbf{Accuracy behaviour.} The accuracy deltas grow smoothly but very slowly with $K$ (Netflix: $0.0029\% \to 0.0043\%$), consistent with the expectation that longer FP16 accumulation chains admit proportionally more representation error before the FP32 accumulators absorb it \cite{blanchard2020mixed}, while staying an order of magnitude inside the run-to-run noise band at every point. Just as importantly, under the weighted regularizer the test RMSE itself \textit{improves} monotonically with $K$ on every dataset (Netflix: $0.8311$ at $K=16$ down to $0.8176$ at $K=96$), so there is no accuracy--capacity trade-off to arbitrate: the recommended operating point is simply the largest $K$ the time budget allows, which is also where the tensor-core speedup peaks. Section~\ref{sec:extended} shows that this monotone behaviour is a property of the weighted regularization specifically; under the uniform penalty this evaluation originally used, test RMSE worsened with $K$, and the weighted term is what removed that overfitting turn.

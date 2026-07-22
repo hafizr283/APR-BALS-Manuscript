@@ -1,0 +1,262 @@
+% Encoding: UTF-8
+% References for: Accelerating ALS Matrix Factorization on GPUs via
+% Mixed-Precision Tensor Cores (APR-BALS). IEEE style via IEEEtran.bst.
+
+%---------------- Recommender systems and matrix factorization ----------------
+
+@article{koren2009matrix,
+  author    = {Koren, Yehuda and Bell, Robert and Volinsky, Chris},
+  title     = {Matrix factorization techniques for recommender systems},
+  journal   = {Computer},
+  volume    = {42},
+  number    = {8},
+  pages     = {30--37},
+  year      = {2009},
+  publisher = {IEEE}
+}
+
+@inproceedings{zhou2008largescale,
+  author    = {Zhou, Yunhong and Wilkinson, Dennis and Schreiber, Robert and Pan, Rong},
+  title     = {Large-scale parallel collaborative filtering for the {Netflix} prize},
+  booktitle = {Proceedings of the 4th International Conference on Algorithmic Aspects in Information and Management (AAIM)},
+  series    = {Lecture Notes in Computer Science},
+  volume    = {5034},
+  pages     = {337--348},
+  year      = {2008},
+  publisher = {Springer}
+}
+
+@inproceedings{bennett2007netflix,
+  author    = {Bennett, James and Lanning, Stan},
+  title     = {The {Netflix} prize},
+  booktitle = {Proceedings of the KDD Cup and Workshop},
+  address   = {San Jose, CA, USA},
+  pages     = {3--6},
+  year      = {2007}
+}
+
+@article{harper2016movielens,
+  author    = {Harper, F. Maxwell and Konstan, Joseph A.},
+  title     = {The {MovieLens} datasets: History and context},
+  journal   = {ACM Transactions on Interactive Intelligent Systems},
+  volume    = {5},
+  number    = {4},
+  pages     = {19:1--19:19},
+  year      = {2015},
+  publisher = {ACM}
+}
+
+@inproceedings{hu2008collaborative,
+  author    = {Hu, Yifan and Koren, Yehuda and Volinsky, Chris},
+  title     = {Collaborative filtering for implicit feedback datasets},
+  booktitle = {Proceedings of the 8th IEEE International Conference on Data Mining (ICDM)},
+  pages     = {263--272},
+  year      = {2008},
+  publisher = {IEEE}
+}
+
+@inproceedings{sarwar2001item,
+  author    = {Sarwar, Badrul and Karypis, George and Konstan, Joseph and Riedl, John},
+  title     = {Item-based collaborative filtering recommendation algorithms},
+  booktitle = {Proceedings of the 10th International Conference on World Wide Web (WWW)},
+  pages     = {285--295},
+  year      = {2001},
+  publisher = {ACM}
+}
+
+@inproceedings{koren2008factorization,
+  author    = {Koren, Yehuda},
+  title     = {Factorization meets the neighborhood: A multifaceted collaborative filtering model},
+  booktitle = {Proceedings of the 14th ACM SIGKDD International Conference on Knowledge Discovery and Data Mining (KDD)},
+  pages     = {426--434},
+  year      = {2008},
+  publisher = {ACM}
+}
+
+@article{gomez2016netflix,
+  author    = {Gomez-Uribe, Carlos A. and Hunt, Neil},
+  title     = {The {Netflix} recommender system: Algorithms, business value, and innovation},
+  journal   = {ACM Transactions on Management Information Systems},
+  volume    = {6},
+  number    = {4},
+  pages     = {13:1--13:19},
+  year      = {2016},
+  publisher = {ACM}
+}
+
+@article{schafer2001ecommerce,
+  author    = {Schafer, J. Ben and Konstan, Joseph A. and Riedl, John},
+  title     = {E-commerce recommendation applications},
+  journal   = {Data Mining and Knowledge Discovery},
+  volume    = {5},
+  number    = {1--2},
+  pages     = {115--153},
+  year      = {2001},
+  publisher = {Springer}
+}
+
+%---------------- Parallel and GPU-accelerated factorization ----------------
+
+@inproceedings{recht2011hogwild,
+  author    = {Recht, Benjamin and Re, Christopher and Wright, Stephen and Niu, Feng},
+  title     = {Hogwild!: A lock-free approach to parallelizing stochastic gradient descent},
+  booktitle = {Advances in Neural Information Processing Systems 24 (NIPS)},
+  pages     = {693--701},
+  year      = {2011}
+}
+
+@inproceedings{gemulla2011large,
+  author    = {Gemulla, Rainer and Nijkamp, Erik and Haas, Peter J. and Sismanis, Yannis},
+  title     = {Large-scale matrix factorization with distributed stochastic gradient descent},
+  booktitle = {Proceedings of the 17th ACM SIGKDD International Conference on Knowledge Discovery and Data Mining (KDD)},
+  pages     = {69--77},
+  year      = {2011},
+  publisher = {ACM}
+}
+
+@inproceedings{yu2012scalable,
+  author    = {Yu, Hsiang-Fu and Hsieh, Cho-Jui and Si, Si and Dhillon, Inderjit S.},
+  title     = {Scalable coordinate descent approaches to parallel matrix factorization for recommender systems},
+  booktitle = {Proceedings of the 12th IEEE International Conference on Data Mining (ICDM)},
+  pages     = {765--774},
+  year      = {2012},
+  publisher = {IEEE}
+}
+
+@inproceedings{tan2016faster,
+  author    = {Tan, Wei and Cao, Liangliang and Fong, Liana},
+  title     = {Faster and cheaper: Parallelizing large-scale matrix factorization on {GPUs}},
+  booktitle = {Proceedings of the 25th ACM International Symposium on High-Performance Parallel and Distributed Computing (HPDC)},
+  pages     = {219--230},
+  year      = {2016},
+  publisher = {ACM}
+}
+
+@inproceedings{xie2017cumf,
+  author    = {Xie, Xiaolong and Tan, Wei and Fong, Liana L. and Liang, Yun},
+  title     = {{CuMF\_SGD}: Parallelized stochastic gradient descent for matrix factorization on {GPUs}},
+  booktitle = {Proceedings of the 26th ACM International Symposium on High-Performance Parallel and Distributed Computing (HPDC)},
+  pages     = {79--92},
+  year      = {2017},
+  publisher = {ACM}
+}
+
+@inproceedings{gates2015accelerating,
+  author    = {Gates, Mark and Anzt, Hartwig and Kurzak, Jakub and Dongarra, Jack},
+  title     = {Accelerating collaborative filtering using concepts from high performance computing},
+  booktitle = {Proceedings of the IEEE International Conference on Big Data},
+  pages     = {667--676},
+  year      = {2015},
+  publisher = {IEEE}
+}
+
+%---------------- Tensor cores and mixed-precision computing ----------------
+
+@inproceedings{markidis2018nvidia,
+  author    = {Markidis, Stefano and Chien, Steven Wei Der and Laure, Erwin and Peng, Ivy Bo and Vetter, Jeffrey S.},
+  title     = {{NVIDIA} tensor core programmability, performance \& precision},
+  booktitle = {Proceedings of the IEEE International Parallel and Distributed Processing Symposium Workshops (IPDPSW)},
+  pages     = {522--531},
+  year      = {2018},
+  publisher = {IEEE}
+}
+
+@inproceedings{micikevicius2018mixed,
+  author    = {Micikevicius, Paulius and Narang, Sharan and Alben, Jonah and Diamos, Gregory and Elsen, Erich and Garcia, David and Ginsburg, Boris and Houston, Michael and Kuchaiev, Oleksii and Venkatesh, Ganesh and Wu, Hao},
+  title     = {Mixed precision training},
+  booktitle = {Proceedings of the 6th International Conference on Learning Representations (ICLR)},
+  year      = {2018}
+}
+
+@inproceedings{haidar2018harnessing,
+  author    = {Haidar, Azzam and Tomov, Stanimire and Dongarra, Jack and Higham, Nicholas J.},
+  title     = {Harnessing {GPU} tensor cores for fast {FP16} arithmetic to speed up mixed-precision iterative refinement solvers},
+  booktitle = {Proceedings of the International Conference for High Performance Computing, Networking, Storage and Analysis (SC18)},
+  pages     = {47:1--47:11},
+  year      = {2018},
+  publisher = {IEEE}
+}
+
+@article{blanchard2020mixed,
+  author    = {Blanchard, Pierre and Higham, Nicholas J. and Lopez, Florent and Mary, Theo and Pranesh, Srikara},
+  title     = {Mixed precision block fused multiply-add: Error analysis and application to {GPU} tensor cores},
+  journal   = {SIAM Journal on Scientific Computing},
+  volume    = {42},
+  number    = {3},
+  pages     = {C124--C141},
+  year      = {2020}
+}
+
+@article{jia2018dissecting,
+  author    = {Jia, Zhe and Maggioni, Marco and Staiger, Benjamin and Scarpazza, Daniele P.},
+  title     = {Dissecting the {NVIDIA} {Volta} {GPU} architecture via microbenchmarking},
+  journal   = {arXiv preprint arXiv:1804.06826},
+  year      = {2018}
+}
+
+@article{zachariadis2020accelerating,
+  author    = {Zachariadis, Orestis and Satpute, Nitin and G{\'o}mez-Luna, Juan and Olivares, Joaqu{\'i}n},
+  title     = {Accelerating sparse matrix--matrix multiplication with {GPU} tensor cores},
+  journal   = {Computers \& Electrical Engineering},
+  volume    = {88},
+  pages     = {106848},
+  year      = {2020},
+  publisher = {Elsevier}
+}
+
+@manual{nvidia2023cuda,
+  author       = {{NVIDIA Corporation}},
+  title        = {{CUDA C++} Programming Guide, Version 12},
+  year         = {2023},
+  note         = {[Online]. Available: https://docs.nvidia.com/cuda/cuda-c-programming-guide/}
+}
+
+%---------------- Numerical linear algebra and batched solvers ----------------
+
+@book{golub2013matrix,
+  author    = {Golub, Gene H. and Van Loan, Charles F.},
+  title     = {Matrix Computations},
+  edition   = {4th},
+  publisher = {Johns Hopkins University Press},
+  address   = {Baltimore, MD, USA},
+  year      = {2013}
+}
+
+@book{higham2002accuracy,
+  author    = {Higham, Nicholas J.},
+  title     = {Accuracy and Stability of Numerical Algorithms},
+  edition   = {2nd},
+  publisher = {SIAM},
+  address   = {Philadelphia, PA, USA},
+  year      = {2002}
+}
+
+@article{abdelfattah2017factorization,
+  author    = {Abdelfattah, Ahmad and Haidar, Azzam and Tomov, Stanimire and Dongarra, Jack},
+  title     = {Factorization and inversion of a million matrices using {GPUs}: Challenges and countermeasures},
+  journal   = {Procedia Computer Science},
+  volume    = {108},
+  pages     = {606--615},
+  year      = {2017},
+  publisher = {Elsevier}
+}
+
+@inproceedings{volkov2008benchmarking,
+  author    = {Volkov, Vasily and Demmel, James W.},
+  title     = {Benchmarking {GPUs} to tune dense linear algebra},
+  booktitle = {Proceedings of the ACM/IEEE Conference on Supercomputing (SC)},
+  pages     = {31:1--31:11},
+  year      = {2008},
+  publisher = {IEEE}
+}
+
+@article{chen2021bals,
+  author    = {Chen, Jing and Fang, Jianbin and Liu, Weifeng and Yang, Canqun},
+  title     = {{BALS}: Blocked Alternating Least Squares for Parallel Sparse Matrix Factorization on {GPUs}},
+  journal   = {IEEE Transactions on Parallel and Distributed Systems},
+  volume    = {32},
+  number    = {9},
+  pages     = {2291--2306},
+  year      = {2021},
+  publisher = {IEEE}
+}

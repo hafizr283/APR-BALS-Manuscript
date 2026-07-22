@@ -1,0 +1,207 @@
+\section{The APR-BALS System}
+\label{sec:method}
+
+\subsection{ALS Formulation and Cost Model}
+\label{ssec:formulation}
+
+Let $\mathcal{U}$ be the user set and $\mathcal{I}$ the item set, with $|\mathcal{U}| = m$ and $|\mathcal{I}| = n$. The known ratings sit in a sparse matrix $R \in \mathbb{R}^{m \times n}$, and $\Omega = \{(u,i) \mid r_{ui} \text{ is observed}\}$ keeps the positions of the known entries. A rank-$K$ factorization writes
+\begin{equation}
+R \approx X Y^{\mathsf{T}},
+\label{eq:mf_model}
+\end{equation}
+where $X \in \mathbb{R}^{m \times K}$ holds one latent vector $\mathbf{x}_u$ per user and $Y \in \mathbb{R}^{n \times K}$ holds one latent vector $\mathbf{y}_i$ per item, so a predicted rating is the inner product $\hat{r}_{ui} = \mathbf{x}_u^{\mathsf{T}} \mathbf{y}_i$. Training minimizes the squared error over the known ratings with a regularization term:
+\begin{multline}
+\min_{X,Y} \sum_{(u,i)\in\Omega} \left( r_{ui} - \mathbf{x}_u^{\mathsf{T}} \mathbf{y}_i \right)^{2} \\
++ \lambda \Bigl( \sum_{u} \left\lVert \mathbf{x}_u \right\rVert^{2} + \sum_{i} \left\lVert \mathbf{y}_i \right\rVert^{2} \Bigr).
+\label{eq:mf_objective}
+\end{multline}
+The objective is non-convex in $X$ and $Y$ jointly, but freezing one factor turns it into plain ridge regression, and ALS uses exactly this trick. With $Y$ frozen and $\Omega(u)$ the set of items rated by user $u$, setting the gradient of the per-user loss to zero yields the normal equation
+\begin{equation}
+\Bigl( \underbrace{Y_{\Omega(u)}^{\mathsf{T}} Y_{\Omega(u)}}_{A_u} + \lambda I \Bigr)\, \mathbf{x}_u = \underbrace{Y_{\Omega(u)}^{\mathsf{T}} \mathbf{r}_u}_{\mathbf{b}_u},
+\label{eq:als_update}
+\end{equation}
+where $Y_{\Omega(u)}$ stacks the factor rows of the items rated by $u$ and $\mathbf{r}_u$ collects the ratings of $u$. The matrix $A_u + \lambda I$ is symmetric positive definite, so the system is solved by Cholesky factorization followed by forward and backward substitution \cite{golub2013matrix}. The item side is symmetric: freeze $X$ and solve $(X_{\Omega(i)}^{\mathsf{T}} X_{\Omega(i)} + \lambda I)\,\mathbf{y}_i = X_{\Omega(i)}^{\mathsf{T}} \mathbf{r}_i$ for every item. One full ALS iteration solves all users, then all items, then checks convergence \cite{zhou2008largescale,koren2009matrix}.
+
+Every half-iteration therefore does two big jobs. The first builds the $K \times K$ Gram matrix $A_u$ and the right-hand side $\mathbf{b}_u$ for every entity. Using the symmetry of $A_u$, this takes about
+\begin{equation}
+F_{\text{gram}} = 2\,|\Omega| \left( \frac{K(K+1)}{2} + K \right)
+\label{eq:gram_flops}
+\end{equation}
+floating-point operations per side. The second solves $m$ (or $n$) independent symmetric positive-definite systems, each costing roughly $K^{3}/3$ operations. On the Netflix dataset ($|\Omega| \approx 80.6$ million) at $K=64$, the two Gram sides together account for roughly 690~GFLOP per iteration, dwarfing the solve stage by more than an order of magnitude in operation count, and the FP32 baseline spends over $90\%$ of its time there. That is where tensor cores must be brought to bear.
+
+The cost model also predicts the second-order problem. If the Gram stage is accelerated by a factor of ten or more, the solve stage, previously a rounding error, inherits the critical path. Profiling of the accelerated pipeline confirmed this: at $K \ge 48$ the batched Cholesky solve occupies $56$--$80\%$ of the APR iteration unless it too is redesigned. The methodology therefore treats the solver as a first-class design target rather than a library call.
+
+Three rules were fixed before any kernel was written. First, the FP32 baseline and the accelerated path share every data structure and live in one binary, differing only in dispatch, so that measured ratios isolate the precision mechanism alone. Second, all accumulation runs in FP32; FP16 is used only for operand storage and multiplication inputs \cite{micikevicius2018mixed,blanchard2020mixed}. Third, only $K \in \{16, 32, 48, 64, 96\}$ is accepted, enforced by a compile-time guard, because outside these values the code would fail silently by routing all work to the scalar path or computing a truncated Gram matrix.
+
+\subsection{Overall Framework}
+\label{ssec:framework}
+
+Fig.~\ref{fig:framework} shows the whole pipeline. Preprocessing happens once in separate code and produces a frozen binary file: entities are frequency-sorted, CSR structures of the user and item sides are built from the training data only, and an 80/20 train/test split is stored inside the file itself. At start-up the host builds the tiled structure, measures block densities, and derives the tier split. The training loop then alternates between user and item phases. Inside each phase, entities are processed in batches of 60{,}000, with Gram accumulation and the batched solve overlapped on separate CUDA streams; in the shipped recipe each phase's solve output is additionally extrapolated by the heavy-ball momentum step of Section~\ref{ssec:momentum}. Every five iterations the train RMSE is evaluated and convergence is checked. Both runs read the same binary in the same loop: the FP32 baseline runs first, then APR-BALS, and a comparison summary is emitted at the end.
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=\columnwidth]{figures/fig31_framework.pdf}
+\caption{Overall framework of APR-BALS. The momentum extrapolation step belongs to the shipped recipe (Section~\ref{ssec:momentum}); the two-leg comparison harness of Section~\ref{sec:eval} omits it so that both precision legs share one trajectory.}
+\label{fig:framework}
+\end{figure}
+
+\subsection{Tiled Storage Format}
+\label{ssec:storage}
+
+Two preprocessing decisions matter for everything downstream. \textit{Frequency sorting} gives users and items new indices ordered by rating count from high to low. The sort runs once in preprocessing, so training pays nothing for it, and after sorting all the busy entities sit together at the front of the index range: a precision tier becomes a simple index range, not a scatter list. \textit{The frozen split} means the baseline, the APR run, and every external system evaluated in Section~\ref{sec:extended} read exactly the same arrays, so no comparison in this paper suffers from split variance.
+
+For the scalar path, the training matrix is additionally organized into the two-dimensional tiled BALS format \cite{chen2021bals}. The matrix is partitioned into tiles of $XB \times YB$ entries with $XB = 32$ rows and $YB = 256$ columns (reduced to 128 for $K > 32$ so that a tile's staged feature rows still fit in shared memory). For each tile, the format records the sorted list of distinct column indices appearing in it, a per-row segment array giving each row's nonzeros as (local column, value) pairs, and the tile density
+\begin{equation}
+d_t = \frac{\mathrm{nnz}(t)}{XB \cdot YB}.
+\label{eq:tile_density}
+\end{equation}
+Tiles containing no nonzeros are excluded from a compacted active-tile list; on Netflix this removes about $30\%$ of all tiles before any kernel launches. Fig.~\ref{fig:tileformat} depicts the layout. The distinct-column list allows a tile's feature rows to be staged into shared memory once and reused by all 32 rows, and the density $d_t$ later drives a per-tile storage-precision choice inside the scalar kernel.
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=\columnwidth]{figures/fig32_tileformat.pdf}
+\caption{The BALS tiled storage format used by the scalar path.}
+\label{fig:tileformat}
+\end{figure}
+
+\subsection{Adaptive Precision Tier Dispatch}
+\label{ssec:dispatch}
+
+The core idea of APR-BALS is that a sparse problem contains a dense majority when viewed along the right axis. Because entities are frequency-sorted, a threshold on rating count corresponds to an index prefix, and three tiers are defined:
+\begin{equation}
+\text{tier}(u) =
+\begin{cases}
+\text{giant}, & n_u \ge \theta_g, \\[2pt]
+\text{dense}, & \theta_d \le n_u < \theta_g, \\[2pt]
+\text{sparse}, & n_u < \theta_d,
+\end{cases}
+\label{eq:tier_def}
+\end{equation}
+where $n_u$ is the entity's training rating count, $\theta_d = 4$ (the WMMA tile depth makes shorter gather loops unprofitable), and $\theta_g$ is a per-dataset threshold selected by a small automated sweep (values between 128 and 2048 all perform within a few percent, so the choice is not delicate). The dense-tier boundary is rounded down to a multiple of $XB = 32$ so that tier boundaries coincide with tile-row boundaries and the scalar kernel's work list can simply begin at the first sparse tile-row.
+
+Giant and dense entities are processed by tensor-core kernels operating on FP16 copies of the factor matrices; sparse entities take the scalar FP32 path. The dispatch is heavily skewed in the useful direction: although only $6.5$--$37\%$ of tiles qualify as dense across the large evaluation datasets, those tiles contain $97.6$--$99.8\%$ of the training nonzeros (Table~\ref{tab:tiercoverage}); the widest, sparsest catalogue (ML-32M) has the smallest dense-tile share and still routes $97.6\%$ of its nonzeros to the tensor-core tiers. Almost all arithmetic rides the fast path while the long sparse tail, numerous but nearly empty, is handled by hardware that tolerates irregularity. Fig.~\ref{fig:tiers} illustrates the partition.
+
+\begin{table}[!t]
+\caption{Precision-Tier Coverage of the User-Side Training Nonzeros}
+\label{tab:tiercoverage}
+\centering
+\footnotesize
+\renewcommand{\arraystretch}{1.2}
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lrrrr}
+\toprule
+\textbf{Dataset} & \textbf{FP16} & \textbf{FP32} & \textbf{NNZ on} & \textbf{NNZ on} \\
+ & \textbf{tiles (\%)} & \textbf{tiles (\%)} & \textbf{FP16 (\%)} & \textbf{FP32 (\%)} \\
+\midrule
+Netflix   & 34.4 & 65.6 & 98.2 & 1.8 \\
+ML-20M    & 17.0 & 83.0 & 98.4 & 1.6 \\
+ML-10M    & 36.8 & 63.2 & 98.8 & 1.2 \\
+ML-32M    & 6.5  & 93.5 & 97.6 & 2.4 \\
+ML-100K   & 78.6 & 21.4 & 99.8 & 0.2 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=\columnwidth]{figures/fig33_tiers.pdf}
+\caption{Adaptive three-tier precision dispatch over frequency-sorted entities.}
+\label{fig:tiers}
+\end{figure}
+
+A second, finer-grained precision decision operates inside the scalar kernel itself: tiles whose density satisfies $d_t \ge \tau_1$ with $\tau_1 = 10^{-3}$ stage their gathered feature rows in shared memory as FP16, halving staging bandwidth and capacity, while genuinely sparse tiles stage in FP32. All multiply--accumulate arithmetic in the scalar kernel remains FP32 regardless of staging precision. Disabling the entire mechanism is trivial: the baseline run uploads a zeroed density array, which forces every tile below both thresholds, and this is exactly how the FP32 reference is produced.
+
+\subsection{Tensor-Core Gram Kernels}
+\label{ssec:wmma}
+
+Two WMMA kernels serve the fast path. Both consume a persistent FP16 copy of the current factor matrix, converted once per phase rather than per gather, which halves gather bandwidth relative to converting FP32 elements on the fly and produces bit-identical results to per-element conversion.
+
+\textbf{Dense kernel.} One warp processes one entity. The warp iterates over the entity's rated items in chunks of 16: the corresponding FP16 feature rows are gathered into a shared-memory staging tile of shape $16 \times K$ using 16-byte vector loads, and the ratings of the chunk are staged alongside. Writing $K_T = K/16$, the Gram update for one chunk is the product of the staged block with its own transpose, which the kernel expresses as
+\begin{equation}
+N_{\mathrm{frag}} = \frac{K_T (K_T + 1)}{2}
+\label{eq:frag_count}
+\end{equation}
+WMMA multiply--accumulate operations. Only the upper triangle of the symmetric result is computed and stored, which saves nearly half the tensor-core work and half the write traffic. Accumulation occurs in FP32 fragments held in registers across all chunks of the entity, and the right-hand side $\mathbf{b}_u$ is accumulated in the same pass from the staged ratings. For $K \le 48$, a register prefetch double buffer issues chunk $t{+}1$'s gathers before chunk $t$'s matrix operations are consumed, hiding gather latency beneath tensor-core work; the transformation is bit-identical. It is disabled at $K \ge 64$, where register pressure grows and the kernel is no longer the bottleneck. Fig.~\ref{fig:wmma} sketches the data flow.
+
+\textbf{Giant kernel.} Entities with tens of thousands of ratings would leave a single warp iterating for thousands of chunks while the rest of the GPU idles, so the giant tier assigns one thread block of four warps per entity. Each warp accumulates a partial Gram matrix over an interleaved subset of chunks, and the partials are reduced through shared memory before a single write-out. The reduction uses only block-level synchronization; no atomic operations appear anywhere in the WMMA path.
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=\columnwidth]{figures/fig34_wmma.pdf}
+\caption{Warp-level Gram accumulation on tensor cores.}
+\label{fig:wmma}
+\end{figure}
+
+\subsection{Scalar FP32 Kernel and the Honest Baseline}
+\label{ssec:scalar}
+
+The scalar kernel computes Gram contributions tile by tile from the BALS format. A thread block stages one tile's distinct feature rows into shared memory, then each thread accumulates a small register block of the $K \times K$ output, $RR \times RC$ elements per assigned row, with $RR = RC = 3$ for $K \in \{48, 96\}$ and $2$ otherwise, chosen as the smallest register tile that still fills a 1024-thread block. Contributions are flushed to the entity's Gram buffer with atomic additions, which is safe because the WMMA tiers write disjoint index ranges with plain stores and only the sparse tail accumulates atomically.
+
+One structural decision in this kernel determines the credibility of every speedup figure in this paper. In an early version, one thread block covered an entire 32-row tile-row, forcing each thread to hold $K^{2}/32$ persistent accumulators; under the kernel's 64-register occupancy cap these spilled to local memory at $K \ge 48$, and the resulting spill traffic, estimated at hundreds of gigabytes per iteration and confirmed by \texttt{ptxas} stack-frame reports, silently throttled the FP32 baseline from ${\sim}230$ to $51$--$63$~GFLOP/s. Speedups computed against that crippled baseline reached $30$--$44\times$ and were entirely spurious. The remedy, referred to as row splitting, partitions each tile-row across $G$ sibling blocks along a second grid dimension ($G = 1, 2, 4, 8, 8$ for the five supported $K$), shrinking the persistent accumulator set $G$-fold so that it remains register-resident (verified: 0--64 bytes of stack on every running template). Per-row arithmetic order is unchanged, so results are identical up to pre-existing atomic-addition nondeterminism. All reported baselines use the corrected kernel.
+
+\subsection{Batched Cholesky Solvers}
+\label{ssec:cholesky}
+
+Every entity's regularized system $(A_u + \lambda I)\mathbf{x}_u = \mathbf{b}_u$ is solved on the GPU by Cholesky factorization. The regularization term is applied to the diagonal inside the solver and appears nowhere in the accumulation kernels, so both precision paths solve literally the same systems. Two solver designs are dispatched by $K$ (Table~\ref{tab:solver_dispatch}).
+
+\textbf{Thread-per-system solver ($K = 16$).} Each thread factorizes one $16 \times 16$ system entirely in registers and local memory. At this size the matrix fits comfortably in the L1 working set and any cooperative scheme merely adds synchronization overhead; measurements showed this design beating a warp-cooperative alternative by roughly $1.3\times$ at $K=16$ while losing badly at $K \ge 32$.
+
+\textbf{Tiled blocked solver ($K \ge 32$).} For larger $K$, a warp-cooperative packed-triangle solver was implemented first, but a roofline analysis showed it stuck near $2\%$ of FP32 peak, bound neither by memory nor by arithmetic. What held it back was its synchronization skeleton of $2K$ block-wide barriers and $K$ serial dot-product chains per system. The production solver therefore restructures the factorization around $16 \times 16$ shared-memory tiles with a stride-17 row pitch that eliminates bank conflicts on column walks, one system per thread block. Four ideas are stacked, each validated in isolation on a standalone 60{,}000-system microbenchmark:
+\begin{enumerate}
+\item \textbf{Blocked panels.} Per 16-column panel, a single warp factorizes the diagonal tile, all threads solve the panel's triangular rows in parallel, and the trailing update is computed with $2 \times 2$ register-blocked dot products. Block-wide barriers fall from $2K$ to roughly $3K/16$.
+\item \textbf{Folded forward solve.} The right-hand side rides through the panels as one extra triangular-solve row plus one dot product per remaining row (a bordered-matrix formulation), so no separate forward-substitution phase exists.
+\item \textbf{Inverse-diagonal backward solve.} Each panel's triangular solve additionally processes 16 identity rows, yielding the rows of $L_{11}^{-\mathsf{T}}$, which are stored in the never-read upper half of the diagonal tile; the backward solve then becomes one parallel matrix--vector product per tile column instead of 16 serial substitution steps.
+\item \textbf{Factorization hidden under the update.} The next diagonal tile is updated first, and warp~0 factorizes it concurrently while the remaining warps process the bulk trailing update, hiding the only serial phase for every panel but the first.
+\end{enumerate}
+A final refinement replaces the per-element index arithmetic of the load phase with a host-precomputed scatter map whose entries are 16-byte vector loads where alignment permits; the same values land in the same shared-memory slots, so the change is bit-identical (verified by exhaustive memory comparison over 60{,}000 systems at every $K$). The combined solver runs $1.86\times$, $1.93\times$, $2.08\times$, and $2.26\times$ faster than the packed design at $K = 32, 48, 64, 96$ respectively. Fig.~\ref{fig:cholesky} shows the tile structure and phase overlap.
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=\columnwidth]{figures/fig35_cholesky.pdf}
+\caption{The tiled blocked Cholesky solver for $K \ge 32$.}
+\label{fig:cholesky}
+\end{figure}
+
+\begin{table}[!t]
+\caption{Solver Dispatch and Launch Geometry per Latent Dimension}
+\label{tab:solver_dispatch}
+\centering
+\footnotesize
+\renewcommand{\arraystretch}{1.2}
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lllll}
+\toprule
+\textbf{$K$} & \textbf{Solver} & \textbf{Threads/} & \textbf{Shared} & \textbf{Row} \\
+ & & \textbf{system} & \textbf{memory} & \textbf{split $G$} \\
+\midrule
+16 & thread-per-system & 1   & none    & 1 \\
+32 & tiled blocked     & 64  & 3.4 KB  & 2 \\
+48 & tiled blocked     & 96  & 6.8 KB  & 4 \\
+64 & tiled blocked     & 128 & 11.1 KB & 8 \\
+96 & tiled blocked     & 128 & 23.1 KB & 8 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Execution Pipeline}
+\label{ssec:pipeline}
+
+Gram buffers for $K \times K$ matrices cannot be held for half a million entities at once, so each phase processes entities in batches of 60{,}000. The batch loop is pipelined across two CUDA streams: accumulation kernels run on a compute stream while each completed batch's Cholesky solve is handed to a second, higher-priority stream operating on a double-buffered Gram allocation. Event-based handshakes enforce the two true dependencies (a batch's solve waits for its accumulation; a buffer's reuse waits for the solve that last read it). Timing events wrap every solve launch individually, which is what makes the per-stage profiles in Section~\ref{sec:eval} trustworthy; an earlier scheme timed only phase boundaries and silently charged all solve time to the accumulation rows.
+
+Three provisions keep the pipeline lean. Zero-initialization is applied only to the scalar-path region of each Gram buffer, because the WMMA tiers overwrite their entities' buffers completely. Batches lying entirely inside the dense region skip the scalar-kernel launch altogether. And all pipeline kernels are pinned to a single shared-memory carveout configuration, since kernels with differing carveouts cannot co-execute on Ampere and were found to serialize the streams between launches; the sole exception is the $K=16$ thread-per-system solver, which keeps the driver default because its locals live in L1. Fig.~\ref{fig:pipeline} illustrates the schedule. On current hardware the measured overlap gain is small, because both the solver and the WMMA kernels saturate shared-memory capacity and their blocks rarely co-reside. But the pipeline costs nothing, is bit-identical, and automatically converts any future solver slimming into wall-clock gains, observed at $K=96$ where the tiled solver's arrival turned the previously idle overlap into a $3\times$ improvement of the solve row.
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=\columnwidth]{figures/fig36_pipeline.pdf}
+\caption{Entity-batched dual-stream execution pipeline.}
+\label{fig:pipeline}
+\end{figure}
+
+The RMSE evaluation kernel completes the loop: each thread computes one rating's squared error using vectorized factor loads, blocks reduce in shared memory in double precision, and a single atomic addition per block produces the global sum. Predictions use the FP32 factors for both paths, so the metric itself is precision-neutral.
+
+\subsection{Convergence Protocol and Fair Comparison}
+\label{ssec:protocol}
+
+Both training paths follow one protocol. The factors start from the same seeded pseudo-random sequence with cuMF-scale $U(0,0.2)$ initialization, the regularizer is the weighted ALS-WR term of \cite{zhou2008largescale} with $\lambda = 0.048$ (each entity's diagonal receives $\lambda\,n_u$; Section~\ref{sec:extended} contrasts this against a uniform penalty and shows why the weighted form is the right default), the train RMSE is evaluated every five iterations, and training stops when the change between consecutive evaluations falls below $10^{-3}$, with a ceiling of 50 iterations. The check cadence is part of the convergence semantics: the delta is measured between successive checks, so changing the cadence changes the stopping point, and the cadence is therefore held fixed everywhere.
+
+The fairness of the comparison comes from the single-binary design. To produce the baseline, a zeroed density array is uploaded, which routes every tile to the FP32 scalar path and suppresses the WMMA launches; every other component is shared verbatim, including the storage format, the batch structure, the solver, the RMSE kernel, the convergence rule, and the stream pipeline. Further invariants were enforced throughout: CSR and tile structures are built from training data only, regularization enters only through the solver diagonal, the scalar kernel computes the full $K \times K$ Gram matrix (a triangular version actually runs slower with its access pattern, and we refused to weaken the baseline), and convergence is always judged on the train RMSE, with the test RMSE playing no part in stopping.

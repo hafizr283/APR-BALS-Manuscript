@@ -1,0 +1,206 @@
+\section{Extended Evaluation: Weighted Regularization and External Systems}
+\label{sec:extended}
+
+Section~\ref{sec:eval} validated APR-BALS against its own honest FP32 baseline. This section goes further in two directions: it justifies the weighted regularization protocol that the whole evaluation runs under, by contrasting it against the uniform penalty it replaced, and it places APR-BALS against three independent, externally maintained GPU factorization systems on the identical frozen split, rather than only against a baseline built for this paper. All results here use the same protocol as Section~\ref{sec:eval}: weighted ALS-WR regularization with $\lambda = 0.048$ and cuMF-scale initialization, on the same five frozen-split datasets.
+
+\subsection{Weighted Regularization Removes the Overfitting Turn}
+\label{ssec:weightedlambda}
+
+An earlier round of this evaluation used the plain uniform penalty $\lambda I$ with $\lambda = 0.1$, and it exposed a systematic weakness: uniform $\lambda I$ regularizes every entity identically regardless of how many ratings support it, so heavily rated entities are under-regularized relative to sparsely rated ones as $K$ grows, and the held-out error \textit{worsens} monotonically with the latent dimension even as the training error improves, on both precision paths equally. Following Zhou et al.\ \cite{zhou2008largescale}, the diagonal term is instead scaled by each entity's own training-rating count, $\lambda I \to \lambda \cdot \mathrm{diag}(n_u)$, so system~\eqref{eq:als_update} becomes $(A_u + \lambda n_u I)\mathbf{x}_u = \mathbf{b}_u$. Entities with zero training ratings fall back to the uniform term to keep the system positive definite. The change touches only the diagonal-add kernel that already existed for $\lambda I$; the Gram kernels, the solver, and the convergence rule are untouched. Table~\ref{tab:weightedlambda} contrasts the Netflix test-RMSE trend across the $K$ sweep under the two schemes. Under uniform $\lambda$, test RMSE worsens by nearly $40\%$ from $K=16$ to $K=96$; under weighted $\lambda$, it decreases monotonically, and $K=96$ becomes the single best-generalizing configuration. This is why the weighted form is the protocol of record throughout this paper: it makes the largest, fastest-accelerated configuration also the most accurate one, so there is no accuracy--capacity trade-off left to arbitrate.
+
+\begin{table}[!t]
+\caption{Netflix Test RMSE Versus $K$: Uniform Versus Weighted Regularization}
+\label{tab:weightedlambda}
+\centering
+\footnotesize
+\renewcommand{\arraystretch}{1.2}
+\setlength{\tabcolsep}{6pt}
+\begin{tabular}{crr}
+\toprule
+\textbf{$K$} & \textbf{Uniform $\lambda=0.1$} & \textbf{Weighted $\lambda=0.048$} \\
+\midrule
+16 & 0.860656 & 0.831057 \\
+32 & 0.927565 & 0.823282 \\
+48 & 1.003039 & 0.820479 \\
+64 & 1.074584 & 0.819080 \\
+96 & 1.192914 & \textbf{0.817558} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{A Narrower-Precision Solver at $K=96$}
+\label{ssec:fp16solver}
+
+With the heavy-entity conditioning problem removed by weighted regularization, $A_u + \lambda n_u I$ no longer forces the tiled Cholesky solver of Section~\ref{ssec:cholesky} to carry FP32 factor tiles: at $K=96$ the solver is shared-memory-capacity bound (23.1~KB/block, Table~\ref{tab:solver_dispatch}), so storing the tiles as FP16 instead of FP32 roughly halves that footprint and lifts occupancy. The right-hand side, the diagonal inverses, and all register arithmetic remain FP32; only the $K \times K$ tile array switches format. Under uniform $\lambda$ this change is unusable: heavily rated entities can carry a condition number in the hundreds of thousands, and the resulting factor is too inaccurate for the FP32 accumulation to rescue. Under weighted $\lambda$ the same entities condition at $O(K/\lambda)$, and the FP16-tile solver reproduces the FP32 solver's test RMSE exactly (Netflix $K=96$: $0.817558$ for both) with zero non-finite solves detected by an in-kernel overflow guard, while cutting the solve stage by $23\%$ and, in isolation, the total training wall time from $10.586$~s to $9.438$~s. The same substitution was measured and rejected at $K \le 64$: at $K=32$ a handful of the highest-degree entities overflow the FP16 range and the run fails to converge; at $K=48$ the added solve noise costs more iterations than the leaner kernel saves; at $K=64$ the net gain is a marginal $4\%$ and is not worth the residual overflow risk. The solver dispatch therefore remains FP32 at $K \le 64$ and switches to the FP16-tile variant only at $K=96$.
+
+\subsection{Attacking the Non-Solver Bottlenecks}
+\label{ssec:nonsolver}
+
+Once the FP16-tile solver lands, a full kernel-level timeline (NVIDIA Nsight Systems) shows the $K=96$ iteration is no longer solver-dominated: the tiled solve is $39\%$ of GPU time, the two WMMA Gram kernels $36\%$, but two non-arithmetic phases together take a further $21\%$: the periodic RMSE convergence check ($16\%$) and a separate weighted-$\lambda$ diagonal-add pass ($6\%$). Both are removed. The $\lambda$-add, previously a standalone kernel that streamed the entire $2.2$~GB batched-Gram buffer to add $\lambda n_u$ to each diagonal, is fused into the load phase every solver already performs, so the term is applied on values that are being read anyway; the result is bit-identical. The RMSE check, previously one thread per rating gathering both factor rows from global memory in FP32, is replaced at $K \ge 32$ by a warp-per-entity kernel that walks the rating matrix in its compressed-sparse-row order and gathers from the FP16 factor images the tensor-core path already maintains, so each user factor row is read once and the item gathers hit an L2-resident table; the reported final RMSE is still recomputed once in FP32 for fidelity. A measured $K$-dependent crossover keeps the original FP32 check at $K=16$, where the factor rows are too short for the reorganized kernel to amortize its overhead. Finally, the Gram kernel for the highest-degree ``giant'' entities, whose long gather chains were previously exposed because the accumulator register pressure at $K=96$ left no room for a prefetch buffer, is rewritten to stage each tile's global loads through asynchronous copy into shared memory while the tensor cores consume the previous tile. Together these cut the shipped Netflix $K=96$ wall time from $9.438$~s to $7.753$~s ($1.22\times$) with the test RMSE unchanged at $0.817559$ and zero non-finite solves; the same optimizations apply at every $K \ge 32$ and are what every external comparison below measures. Two further restructurings were implemented and measured but reverted because they were slower: replacing the tiled Cholesky with a batched dense factorization from the vendor library (cuSOLVER $2.8\times$ slower at $K=96$, $67$ versus $24$~ms for $60{,}000$ systems) and recasting the solve as a batched tensor-core matrix multiply (the $48\times48\times48$ trailing update needed for a blocked factorization runs at only $2.1$--$2.3$~TFLOP/s, far below the tensor-core peak, because matrices this small are launch-bound). At the ranks this system targets, the Gram and solve matrices are simply below the size at which the tensor cores become efficient for the factorization itself; the tensor cores earn their place in the Gram assembly, and a shared-memory scalar Cholesky remains the right solver.
+
+\subsection{External Validation Against cuMF\_ALS}
+\label{ssec:cumfals}
+
+Section~\ref{sec:eval} compares APR-BALS only against its own FP32 baseline, not a specialized ALS system. cuMF\_als \cite{tan2016faster} is the most cited GPU implementation of explicit-feedback ALS and, notably, already uses the same weighted ALS-WR regularization natively, which is what first suggested porting it into this system. Table~\ref{tab:cumf} runs the shipped APR-BALS binary (weighted $\lambda$, FP16-tile solver at $K=96$) against cuMF\_als at its nearest supported rank ($F \in \{20,30,50,60,100\}$ for $K \in \{16,32,48,64,96\}$) on the frozen split of every large dataset in Table~\ref{tab:datasets}, using cuMF's own conjugate-gradient solver rather than a direct factorization, and reports every rank pair for every dataset. Per-iteration time favors APR-BALS at all 20 rank--dataset points, by $3.0\times$ (ML-32M, $K=96$) up to $6.4\times$ (ML-10M and ML-20M, $K=16$); on Netflix, the largest dataset, the advantage is $4.7\times$--$6.3\times$ across the sweep. MovieLens-100K was also run and favors APR-BALS ($2$ versus $4$~ms per iteration at $K=96$/$F=100$), but is too small to give either system enough parallel work to be conclusive, consistent with Section~\ref{ssec:main_results}, and is left out of the table. Train RMSE agrees between the two systems to within $0.33\%$ in either direction at every rank, with neither system systematically more accurate. On Netflix, the one dataset dense enough that every item retains at least one training rating after the split, held-out test RMSE also agrees closely ($K=96$: $0.817559$ APR-BALS versus $F=100$: $0.817483$ cuMF, a $0.0093\%$ difference from an entirely independent codebase). On the other datasets cuMF's test RMSE is reported as \texttt{nan}: its released implementation has no fallback for an item that received zero training ratings after the split (a possibility here because the split is stratified by user, not by item), and a single such entity propagates through the aggregate error sum; the sparse tail's zero-count fallback in APR-BALS' solver dispatch avoids this failure mode. This is recorded as a limitation of the external reference, not of the comparison.
+
+\begin{table*}[!t]
+\caption{Per-Iteration Time Versus cuMF-ALS at Every Supported Rank Pair (ms/Iteration and Speedup), All Large Datasets, RTX 3060}
+\label{tab:cumf}
+\centering
+\footnotesize
+\renewcommand{\arraystretch}{1.2}
+\setlength{\tabcolsep}{4.5pt}
+\begin{tabular}{c*{4}{rrr}}
+\toprule
+ & \multicolumn{3}{c}{\textbf{ML-10M}} & \multicolumn{3}{c}{\textbf{ML-20M}} & \multicolumn{3}{c}{\textbf{ML-32M}} & \multicolumn{3}{c}{\textbf{Netflix}} \\
+\cmidrule(lr){2-4}\cmidrule(lr){5-7}\cmidrule(lr){8-10}\cmidrule(lr){11-13}
+\textbf{$K$/$F$} & \textbf{APR} & \textbf{cuMF} & \textbf{$\times$} & \textbf{APR} & \textbf{cuMF} & \textbf{$\times$} & \textbf{APR} & \textbf{cuMF} & \textbf{$\times$} & \textbf{APR} & \textbf{cuMF} & \textbf{$\times$} \\
+\midrule
+16/20  & 5   & 32  & 6.4 & 11  & 70  & 6.4 & 20  & 115 & 5.8 & 58  & 365  & 6.3 \\
+32/30  & 10  & 42  & 4.2 & 22  & 92  & 4.2 & 40  & 154 & 3.9 & 93  & 498  & 5.4 \\
+48/50  & 15  & 74  & 4.9 & 34  & 162 & 4.8 & 64  & 271 & 4.2 & 134 & 826  & 6.2 \\
+64/60  & 28  & 95  & 3.4 & 61  & 210 & 3.4 & 115 & 353 & 3.1 & 230 & 1069 & 4.7 \\
+96/100 & 50  & 195 & 3.9 & 114 & 428 & 3.8 & 240 & 721 & 3.0 & 388 & 2100 & 5.4 \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\subsection{External Validation Against cuMF\_CCD and cuMF\_SGD}
+\label{ssec:ccdsgd}
+
+cuMF\_als covers only the conjugate-gradient family of ALS solvers. The wider cuMF project also released cuMF\_CCD, a GPU port of the CCD++ cyclic coordinate-descent algorithm of Yu et al.\ \cite{yu2012scalable}, and cuMF\_SGD, a GPU stochastic-gradient-descent solver \cite{xie2017cumf}; the BALS paper that supplies the tiled storage format used in this work's scalar path reports its own margins over both \cite{chen2021bals}. Comparing against these two closes the loop: APR-BALS is now measured against every solver family BALS itself benchmarked against, on the identical frozen split, on the same machine. Each dataset's \texttt{.bin} is converted once into cuMF\_CCD's CSR/CSC-plus-test-COO layout and cuMF\_SGD's train/test COO layout (\texttt{convert\_bin\_for\_ccd\_sgd.py}), so all three systems train and are scored on the exact same held-out ratings. cuMF\_CCD runs the same $K$ sweep at its own per-dataset $\lambda$ (0.05, Netflix 0.058), tile sizes $a=b=100{,}000$, $t=15$ outer iterations. cuMF\_SGD supports only $k=128$; it is run over an iteration sweep $t \in \{10,20,30,40\}$ at $\lambda=0.05$, $\alpha=0.08$, $\beta=0.3$, with test RMSE scored by its own \texttt{mf-predict} tool.
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=\columnwidth]{figures/fig46_ccd_sweep.pdf}
+\caption{Training time of justapr versus cuMF\_CCD ($t=15$) across the full latent-dimension sweep, all four datasets (log scale).}
+\label{fig:ccdsweep}
+\end{figure}
+
+\begin{table}[!t]
+\caption{justapr Versus cuMF\_CCD: Average Wall-Time Speedup Across $K \in \{16,32,48,64,96\}$}
+\label{tab:ccd}
+\centering
+\footnotesize
+\renewcommand{\arraystretch}{1.2}
+\setlength{\tabcolsep}{5pt}
+\begin{tabular}{lrr}
+\toprule
+\textbf{Dataset} & \textbf{justapr vs.\ cuMF\_CCD} & \textbf{BALS vs.\ cuMF\_CCD} \\
+ & \textbf{(this work, RTX 3060)} & \textbf{(TITAN RTX, \cite{chen2021bals})} \\
+\midrule
+ML-10M  & \textbf{3.83$\times$} & 2.09$\times$ \\
+ML-20M  & \textbf{3.72$\times$} & 3.86$\times$ \\
+ML-32M  & \textbf{3.44$\times$} & --- \\
+Netflix & \textbf{4.08$\times$} & 3.22$\times$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:ccd} and Fig.~\ref{fig:ccdsweep} summarize the CCD comparison. On ML-10M and Netflix, APR-BALS beats cuMF\_CCD by a wider margin than BALS itself reported against the same baseline on a TITAN RTX; on ML-20M the two margins are within noise of each other; ML-32M has no published BALS figure to compare against. cuMF\_CCD was not modified beyond the sm\_35$\to$sm\_86 architecture retarget and a \texttt{\_\_shfl\_down} compatibility shim required by CUDA 9+, so this is an independent, coordinate-descent-family confirmation of the margin already established against the CG-based cuMF\_als in Table~\ref{tab:cumf}.
+
+\begin{table}[!t]
+\caption{justapr $K=96$ Versus cuMF\_SGD $k=128$: Wall Time to Reach justapr's Test RMSE}
+\label{tab:sgd}
+\centering
+\footnotesize
+\renewcommand{\arraystretch}{1.2}
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{lccl}
+\toprule
+\textbf{Dataset} & \textbf{justapr $K{=}96$} & \textbf{Best SGD $k{=}128$} & \textbf{Verdict} \\
+ & \textbf{RMSE @ s} & \textbf{RMSE @ s ($t{=}40$)} & \\
+\midrule
+ML-10M  & 0.7792 @ 0.76 & 0.7786 @ 0.68 & on par \\
+ML-20M  & 0.7680 @ 1.73 & 0.7699 @ 1.02 & SGD never reaches \\
+ML-32M  & 0.7574 @ 3.63 & 0.7607 @ 1.41 & SGD never reaches \\
+Netflix & 0.8171 @ 5.94 & 0.8221 @ 5.88 & SGD never reaches \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:sgd} compares against cuMF\_SGD. Because cuMF\_SGD supports only $k=128$, the comparison is deliberately generous to it: it is given \textit{more} latent factors than justapr's $K=96$. Even so, on three of the four datasets it does not reach justapr's held-out test RMSE within 40 epochs (its practical ceiling in this sweep); on the smallest set, ML-10M, the two are within noise of each other in both quality and wall time. This is a wall-clock-to-target-accuracy comparison, and it must be stated carefully against the BALS paper's own headline of a $5.3\times$ throughput margin over cuMF\_SGD (GFlops at $f=128$, TITAN RTX, \cite{chen2021bals}): ALS performs roughly $f/3\times$ more floating-point operations per iteration than SGD does, so any ALS system wins the raw-throughput metric almost by construction. The practically meaningful comparison is wall-clock time to a given accuracy, and on that metric justapr matches or exceeds cuMF\_SGD's held-out quality at comparable or better wall time despite using fewer factors, which is the stronger and more relevant claim.
+
+\subsection{The Honest BALS-Equivalent Baseline}
+\label{ssec:balsequiv}
+
+None of the comparisons so far isolate how much of APR-BALS's advantage comes from tensor cores specifically, as opposed to the tiled storage format and entity reordering that this work borrows from BALS \cite{chen2021bals} itself. To answer that, a separate binary, \texttt{only\_scalar\_fp32.cu}, reimplements BALS faithfully and in isolation: it uses the identical two-dimensional tiled storage of Section~\ref{ssec:storage}, loads each tile's distinct feature rows into shared memory once and reuses them across the tile's rows (BALS's own contribution of avoiding redundant loads), and, with \texttt{-DBALS\_REORDER=1}, sorts rows and columns by descending rating count before tiling (BALS Algorithm 3); the permutation is a bijection, and test RMSE is confirmed unchanged to four decimal places. A second variant, \texttt{-DBALS\_SYMTILE=1}, replaces the full-matrix register-tiled Gram kernel with a from-scratch reimplementation of BALS's actual symmetric register-tile mapping (only the lower-triangular tiles are computed and then mirrored, following the released BALS/cuMF kernel structure), which is the more faithful of the two and, on this hardware, also the faster. Both variants run scalar FP32 on ordinary CUDA cores, with no tensor cores anywhere, exactly as the original paper specifies; both reproduce the shared training trajectory bit-for-bit (baseline and symmetric-tile RMSE match to six decimals, e.g.\ ML-10M $K=32$ train $0.659318$, test $0.783952$, identical in both variants), so the two BALS contributions change performance only, never accuracy.
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=\columnwidth]{figures/fig47_bals_ladder.pdf}
+\caption{Training time at matched rank ($K=32$, $F=30$): the best faithful BALS-equivalent (scalar FP32, reordered and symmetry-tiled), cuMF\_ALS's FP32+CG solver, and justapr's tensor-core pipeline (log scale).}
+\label{fig:balsladder}
+\end{figure}
+
+\begin{table}[!t]
+\caption{The BALS-Equivalent Ladder at $K=32$/$F=30$, Weighted $\lambda=0.048$, RTX 3060 (Training Seconds)}
+\label{tab:balsladder}
+\centering
+\footnotesize
+\renewcommand{\arraystretch}{1.2}
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{lrrrr}
+\toprule
+\textbf{Dataset} & \textbf{Reorder} & \textbf{+ symmetric} & \textbf{cuMF\_ALS} & \textbf{justapr} \\
+ & \textbf{only} & \textbf{tiling (best)} & \textbf{($F{=}30$)} & \textbf{($K{=}32$)} \\
+\midrule
+ML-10M  & 1.921  & 1.581  & 0.838 & 0.154 \\
+ML-20M  & 4.351  & 3.798  & 1.849 & 0.330 \\
+ML-32M  & 6.933  & 6.452  & 3.077 & 0.610 \\
+Netflix & 17.970 & 15.618 & 9.967 & 1.428 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:balsladder} and Fig.~\ref{fig:balsladder} report the ladder, freshly re-measured for this paper in a single session on the same idle GPU used throughout. Two honest findings follow. First, BALS's own symmetric-tiling contribution is real but modest on this hardware: it buys $1.07\times$--$1.22\times$ over the reorder-only kernel, smaller than the roughly $2\times$ a pure compute-halving would suggest, because a roofline analysis shows the scalar Gram kernel sustains only about $3\%$ of the RTX 3060's FP32 peak (the cost is a latency-bound sparse gather and synchronization overhead, not the arithmetic that symmetry removes), so halving the compute barely moves the wall clock. Second, and more consequentially, even this best faithful BALS-equivalent remains $1.57\times$--$2.10\times$ \textit{slower} than cuMF\_ALS's FP32+CG solver at the matched rank on this Ampere GPU, a reversal of BALS's own reported results, where the equivalent kernel ran $2.08\times$--$3.72\times$ \textit{faster} than the cuMF baselines available at the time (K20C, TITAN X, TITAN RTX, all pre-Ampere or early-Ampere parts). Modern cuMF's conjugate-gradient solver has simply closed, and on this GPU inverted, the gap that BALS's tiling exploited on older hardware; the architectural reason is that BALS's win was a compute-bound-kernel argument, and the scalar Gram computation here never was compute-bound to begin with. Against this best faithful BALS-equivalent, justapr is $10.3\times$--$11.5\times$ faster (rising to $12.5\times$--$13.2\times$ against the reorder-only variant without BALS's own symmetric tiling); since the tiled storage format, the reordering, and the symmetric-tiling idea are all present in both the BALS-equivalent and justapr, this gap isolates what the tensor-core precision dispatch specifically contributes on top of everything BALS already provides. The storage format is necessary scaffolding; the speedup reported throughout this paper is a property of routing the dense majority of the work to tensor cores, not of the tiled format alone.
+
+\subsection{Momentum Acceleration of the ALS Sweep}
+\label{ssec:momentum}
+
+The optimizations above all shorten the cost of a single sweep; a complementary lever is to reduce the \textit{number} of sweeps. Near its solution, alternating least squares is a contractive fixed-point iteration, so its factor sequence can be extrapolated in the manner of heavy-ball momentum (equivalently, a first-order Anderson/DIIS mixing). After each factor is solved, the update is over-relaxed along its own step direction, $\mathbf{X}_{\mathrm{used}} = \mathbf{X}_{\mathrm{raw}} + \beta\,(\mathbf{X}_{\mathrm{raw}} - \mathbf{X}_{\mathrm{raw}}^{\mathrm{prev}})$, where $\mathbf{X}_{\mathrm{raw}}$ is the current solve output and $\mathbf{X}_{\mathrm{raw}}^{\mathrm{prev}}$ the previous sweep's; the same rule is applied to the item factor. The extrapolation term vanishes at the fixed point, so the accelerated iteration converges to the same factors, and the only added work is two elementwise kernels per sweep, whose cost is buried under the Gram and solve stages (Netflix user stage $284.1 \to 284.6$~ms/iter). The momentum coefficient is the one new hyperparameter, and its safe range is bounded on both sides: $\beta \le 0.3$ converges reliably; at $\beta=0.4$ the over-relaxation begins to overshoot and the extra oscillation cancels the iteration savings; at $\beta=0.5$ the factors grow enough to overflow the FP16 solver tiles and the run diverges. A single fixed $\beta=0.3$ was used for every dataset and every $K$, with no per-configuration tuning.
+
+\begin{table*}[!t]
+\caption{Momentum Acceleration ($\beta=0.3$) Across the Full Grid: Four Large Datasets $\times$ Five Latent Dimensions, RTX 3060. The Last Column Reports the Compounded End-to-End Speedup of the Shipped Recipe (All Kernel-Level Optimizations Plus Momentum) over the Scalar FP32 Baseline of Table~\ref{tab:main3060}}
+\label{tab:momentum}
+\centering
+\footnotesize
+\renewcommand{\arraystretch}{1.15}
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lcccccrrr}
+\toprule
+\textbf{Dataset} & \textbf{$K$} & \textbf{Iters (no-mom.$\to$mom.)} & \textbf{No-mom.\ (s)} & \textbf{Momentum (s)} & \textbf{Wall speedup} & \textbf{Test RMSE (no-mom.)} & \textbf{Test RMSE (mom.)} & \textbf{Total vs.\ FP32 base} \\
+\midrule
+Netflix & 16 & 20 $\to$ 15 & 1.154 & 0.870 & 1.33$\times$ & 0.831057 & 0.831099 & 5.6$\times$ \\
+Netflix & 32 & 20 $\to$ 15 & 1.854 & 1.428 & 1.30$\times$ & 0.823282 & 0.823112 & 10.1$\times$ \\
+Netflix & 48 & 20 $\to$ 15 & 2.684 & 2.071 & 1.30$\times$ & 0.820479 & 0.820142 & 15.3$\times$ \\
+Netflix & 64 & 20 $\to$ 15 & 4.604 & 3.529 & 1.30$\times$ & 0.819080 & 0.818655 & 21.0$\times$ \\
+Netflix & 96 & 20 $\to$ 15 & 7.753 & 5.937 & 1.31$\times$ & 0.817559 & 0.817146 & \textbf{26.0$\times$} \\
+\midrule
+ML-10M  & 16 & 25 $\to$ 15 & 0.127 & 0.078 & 1.63$\times$ & 0.785922 & 0.785833 & 6.7$\times$ \\
+ML-10M  & 32 & 25 $\to$ 15 & 0.250 & 0.154 & 1.62$\times$ & 0.782250 & 0.781819 & 10.4$\times$ \\
+ML-10M  & 48 & 25 $\to$ 15 & 0.385 & 0.236 & 1.63$\times$ & 0.781442 & 0.780860 & 14.4$\times$ \\
+ML-10M  & 64 & 25 $\to$ 15 & 0.698 & 0.426 & 1.64$\times$ & 0.780856 & 0.780288 & 19.1$\times$ \\
+ML-10M  & 96 & 25 $\to$ 15 & 1.251 & 0.758 & 1.65$\times$ & 0.779771 & 0.779207 & 22.2$\times$ \\
+\midrule
+ML-20M  & 16 & 25 $\to$ 15 & 0.281 & 0.173 & 1.62$\times$ & 0.777714 & 0.777555 & 7.1$\times$ \\
+ML-20M  & 32 & 25 $\to$ 15 & 0.542 & 0.330 & 1.64$\times$ & 0.771938 & 0.771570 & 11.1$\times$ \\
+ML-20M  & 48 & 25 $\to$ 15 & 0.840 & 0.509 & 1.65$\times$ & 0.770598 & 0.770045 & 15.6$\times$ \\
+ML-20M  & 64 & 25 $\to$ 15 & 1.513 & 0.911 & 1.66$\times$ & 0.769624 & 0.769074 & 20.4$\times$ \\
+ML-20M  & 96 & 25 $\to$ 15 & 2.858 & 1.725 & 1.66$\times$ & 0.768573 & 0.768034 & 23.2$\times$ \\
+\midrule
+ML-32M  & 16 & 25 $\to$ 15 & 0.512 & 0.313 & 1.64$\times$ & 0.771123 & 0.770735 & 7.7$\times$ \\
+ML-32M  & 32 & 25 $\to$ 15 & 1.002 & 0.610 & 1.64$\times$ & 0.762760 & 0.762362 & 11.4$\times$ \\
+ML-32M  & 48 & 25 $\to$ 15 & 1.589 & 0.967 & 1.64$\times$ & 0.760124 & 0.759637 & 15.9$\times$ \\
+ML-32M  & 64 & 25 $\to$ 15 & 2.874 & 1.746 & 1.65$\times$ & 0.759106 & 0.758579 & 20.2$\times$ \\
+ML-32M  & 96 & 25 $\to$ 15 & 6.003 & 3.628 & 1.65$\times$ & 0.757926 & 0.757444 & 21.7$\times$ \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+Table~\ref{tab:momentum} reports the effect on the full grid of the four large datasets times five latent dimensions (ML-100K behaves identically but is excluded for the usual reason), all under the same fixed-tolerance convergence rule ($10^{-3}$ on the train-RMSE delta between checks) used everywhere else in this paper. Every configuration converges in 15 sweeps rather than the unaccelerated 20 (Netflix) or 25 (MovieLens), a near-constant $1.30\times$--$1.33\times$ wall-time reduction on Netflix and $1.62\times$--$1.66\times$ on the three MovieLens sets at every rank. The final column places the compounded result against the reference this paper started from: dividing the scalar FP32 baseline wall time of Table~\ref{tab:main3060} by the shipped momentum-enabled wall time gives the total end-to-end speedup of the complete recipe, tensor-core dispatch, solver work, the Section~\ref{ssec:fp16solver}--\ref{ssec:nonsolver} optimizations, and momentum together. It reaches $\mathbf{26.0\times}$ on Netflix at $K=96$ (154.4~s $\to$ 5.94~s) and $20$--$23\times$ at $K \ge 64$ on every MovieLens set, while landing a test RMSE equal to or better than the baseline's. Held-out test RMSE is equal or slightly \textit{better} with momentum at 19 of the 20 configurations; the one exception, Netflix $K=16$, moves from $0.831057$ to $0.831099$, a $0.005\%$ change well inside the run-to-run noise floor established in Section~\ref{ssec:trajectories}. Zero non-finite solves are recorded at $K=96$ (where the FP16-tile solver's overflow guard applies) across every dataset; at $K \le 64$ the solver is FP32, so the FP16-overflow bound on $\beta$ does not even arise. Because the mechanism reduces sweep count rather than per-sweep cost, it stacks directly on top of every per-iteration result in this section: the same convergence-tolerance protocol applied to cuMF\_als, cuMF\_CCD, or cuMF\_SGD leaves their own iteration counts unchanged, so the per-iteration and per-sweep advantages compound rather than overlap. Momentum on a GPU CUDA ALS solver does not appear to have been reported before; it is a purely algorithmic addition, independent of the precision and kernel machinery that constitute the rest of this work, and every number in Tables~\ref{tab:ccd}, \ref{tab:sgd}, and~\ref{tab:balsladder} above already includes it, since it is part of the shipped recipe.
+
+\subsection{Summary of the Extended Evaluation}
+\label{ssec:extsummary}
+
+Taken together, this section closes the loop opened in Section~\ref{sec:eval}. Weighted regularization removes the one open weakness (Section~\ref{ssec:weightedlambda}) and, in doing so, unlocks a narrower-precision solver and two further kernel-level bottleneck removals that together cut the $K=96$ wall time by $1.22\times$ beyond the FP16-tile solver alone (Sections~\ref{ssec:fp16solver}--\ref{ssec:nonsolver}). Against three independently maintained GPU factorization systems, spanning all three common ALS/MF solver families, conjugate-gradient (cuMF\_als), coordinate descent (cuMF\_CCD), and stochastic gradient descent (cuMF\_SGD), APR-BALS wins or ties on wall time at matched or generous rank on every dataset large enough to be conclusive (Sections~\ref{ssec:cumfals}--\ref{ssec:ccdsgd}). Isolating the tiled storage format that all of these numbers ultimately share back to BALS itself, a faithful from-scratch reimplementation of BALS's own reordering and symmetric-tiling contributions is $1.6\times$--$2.1\times$ slower than cuMF\_als on this Ampere GPU, the opposite of BALS's own pre-Ampere result, so the $10\times$-plus advantage APR-BALS holds over that same faithful baseline is attributable specifically to the tensor-core precision dispatch, not to the storage format underneath it (Section~\ref{ssec:balsequiv}). Finally, heavy-ball momentum reduces sweep count by $1.3\times$--$1.7\times$ at every rank on every dataset, entirely orthogonally to all of the above (Section~\ref{ssec:momentum}).

@@ -1,0 +1,66 @@
+\documentclass[lettersize,journal]{IEEEtran}
+\usepackage{amsmath,amsfonts}
+\usepackage{algorithmic}
+\usepackage{algorithm}
+\usepackage{array}
+\usepackage[caption=false,font=normalsize,labelfont=sf,textfont=sf]{subfig}
+\usepackage{textcomp}
+\usepackage{stfloats}
+\usepackage{url}
+\usepackage{verbatim}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{cite}
+\hyphenation{op-tical net-works semi-conduc-tor IEEE-Xplore}
+
+\begin{document}
+
+\title{Accelerating ALS Matrix Factorization on GPUs via Mixed-Precision Tensor Cores}
+
+\author{Md.~Hafizur~Rahman, K.~M.~Azharul~Hasan, and Md.~Mehrab~Hossain~Opi
+\thanks{M.~H.~Rahman is with the Department of Computer Science and Engineering, Khulna University of Engineering \& Technology, Khulna 9203, Bangladesh (e-mail: hafizursiam@gmail.com).}
+\thanks{K.~M.~A.~Hasan is a Professor with the Department of Computer Science and Engineering, Khulna University of Engineering \& Technology, Khulna 9203, Bangladesh (e-mail: az@cse.kuet.ac.bd).}
+\thanks{M.~M.~H.~Opi is an Assistant Professor with the Department of Computer Science and Engineering, Khulna University of Engineering \& Technology, Khulna 9203, Bangladesh (e-mail: opi@cse.kuet.ac.bd).}}
+
+% The paper headers
+\markboth{IEEE Transactions on Parallel and Distributed Systems}%
+{Rahman \MakeLowercase{\textit{et al.}}: Accelerating ALS Matrix Factorization on GPUs via Mixed-Precision Tensor Cores}
+
+\maketitle
+
+\input{sec/0_abstract}
+
+\begin{IEEEkeywords}
+Alternating least squares, collaborative filtering, GPU acceleration, matrix factorization, mixed precision, recommender systems, tensor cores.
+\end{IEEEkeywords}
+
+\input{sec/1_intro}
+\input{sec/2_related}
+\input{sec/3_method}
+\input{sec/4_results}
+\input{sec/5_extended}
+\input{sec/6_conclusion}
+
+\section*{Acknowledgments}
+This work was carried out in the Department of Computer Science and Engineering, Khulna University of Engineering \& Technology (KUET), Khulna, Bangladesh.
+
+\bibliographystyle{IEEEtran}
+\bibliography{ref}
+
+\newpage
+
+\begin{IEEEbiographynophoto}{Md. Hafizur Rahman}
+received the B.Sc. degree in computer science and engineering from Khulna University of Engineering \& Technology (KUET), Khulna, Bangladesh. His research interests include GPU computing, high-performance parallel algorithms, mixed-precision numerical methods, and recommender systems.
+\end{IEEEbiographynophoto}
+
+\begin{IEEEbiographynophoto}{K. M. Azharul Hasan}
+is a Professor with the Department of Computer Science and Engineering, Khulna University of Engineering \& Technology (KUET), Khulna, Bangladesh. His research interests include algorithm design, parallel and distributed processing, and high-performance data analysis.
+\end{IEEEbiographynophoto}
+
+\begin{IEEEbiographynophoto}{Md. Mehrab Hossain Opi}
+is an Assistant Professor with the Department of Computer Science and Engineering, Khulna University of Engineering \& Technology (KUET), Khulna, Bangladesh. He was a World Finalist of the International Collegiate Programming Contest (ICPC) in 2024. His research interests include algorithm design, high-performance computing, and data management.
+\end{IEEEbiographynophoto}
+
+\vfill
+
+\end{document}

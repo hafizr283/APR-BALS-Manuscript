@@ -1,0 +1,53 @@
+\section{Related Work}
+\label{sec:related}
+
+This work sits at the intersection of four research threads: matrix factorization for collaborative filtering, which supplies the algorithmic problem; parallel and GPU-accelerated factorization systems, which define the state of the art in training speed; tensor-core programming and mixed-precision numerics, which supply the hardware capability being exploited; and batched small-matrix linear algebra, which governs the solve stage that becomes critical once the multiplication stage is accelerated.
+
+\subsection{Matrix Factorization for Collaborative Filtering}
+
+Early collaborative filtering meant neighbourhood methods that compute similarity between users or between items directly \cite{sarwar2001item}. The Netflix Prize competition handed researchers about 100 million ratings from around 480{,}000 subscribers \cite{bennett2007netflix}, and after it latent-factor models took over the field. The survey by Koren, Bell, and Volinsky showed that regularized matrix factorization trained on observed entries beats neighbourhood approaches and scales to industrial data volumes \cite{koren2009matrix}; later refinements added neighbourhood information and implicit signals \cite{koren2008factorization}, but the computational core stayed the same. Most such models are trained with stochastic gradient descent (SGD) or with ALS. SGD is cheap per epoch but hard to parallelize, because each update depends on the ones before it. ALS, formalized for the Netflix problem by Zhou et al.\ \cite{zhou2008largescale}, instead solves an independent ridge regression per user and per item in each sweep. It requires more arithmetic per iteration, a $K \times K$ Gram matrix and a Cholesky solve per entity, yet its per-entity independence makes it embarrassingly parallel, and it extends to the confidence-weighted implicit-feedback objectives of Hu et al.\ \cite{hu2008collaborative}. This paper targets the explicit-feedback ALS of \cite{zhou2008largescale} precisely because its dense per-entity subproblems expose structure a tensor core can, in principle, consume. The MovieLens datasets \cite{harper2016movielens} and the Netflix data serve as the standard benchmarks and are used here as well.
+
+\subsection{Parallel and GPU-Accelerated Factorization}
+
+On shared-memory CPUs, Hogwild!\ demonstrated that SGD can run lock-free with negligible accuracy impact \cite{recht2011hogwild}, DSGD partitioned the rating matrix into interchangeable blocks for distributed SGD \cite{gemulla2011large}, and CCD++ recast the problem as coordinate descent with favourable cache behaviour \cite{yu2012scalable}. These systems scale across cores and machines but leave per-operation arithmetic throughput untouched. GPU implementations attack that limit directly. The most prominent explicit-ALS system is cuMF\_als by Tan et al., which aggressively tiles the Gram computation into registers and shared memory and at the time outperformed distributed CPU clusters on the Netflix dataset using a single multi-GPU node \cite{tan2016faster}; its companion cuMF\_SGD showed similar gains for SGD \cite{xie2017cumf}, and the same project released a GPU port of the CCD++ coordinate-descent algorithm above, cuMF\_CCD; Section~\ref{sec:extended} benchmarks against all three. Gates et al.\ formulated the ALS update as batched dense operations and evaluated CPU and GPU backends \cite{gates2015accelerating}. More recently, Chen et al.\ introduced BALS, a blocked ALS formulation designed around a specialized sparse matrix format, which provides the storage baseline for our scalar path \cite{chen2021bals}. All of these systems perform their floating-point work in FP32 (or FP64) on conventional CUDA cores: they predate, or simply do not employ, the specialized matrix units present in every NVIDIA GPU since 2017. Volkov and Demmel's classic study showed how much dense linear-algebra performance depends on matching kernel structure to GPU microarchitecture \cite{volkov2008benchmarking}, a lesson that recurs throughout the present work.
+
+\subsection{Tensor Cores and Mixed-Precision Computing}
+
+Tensor cores execute a matrix multiply--accumulate over $16 \times 16 \times 16$ operands per warp-level instruction, taking FP16 inputs and accumulating in FP32. Markidis et al.\ provided an early characterization of their programmability, throughput, and rounding behaviour \cite{markidis2018nvidia}; microbenchmarking studies documented the underlying instruction and memory behaviour \cite{jia2018dissecting}; and vendor documentation specifies the WMMA programming interface used here \cite{nvidia2023cuda}. On the numerical side, Blanchard et al.\ derived rounding-error bounds for the block fused multiply--add operation that tensor cores implement, establishing that FP32 accumulation of FP16 products behaves far better than pure FP16 arithmetic \cite{blanchard2020mixed}, with Higham's treatment of finite-precision linear algebra providing the broader framework \cite{higham2002accuracy}. Mixed precision is routine in two adjacent fields. In deep learning, Micikevicius et al.\ established the FP16-storage/FP32-accumulate recipe that made half-precision training mainstream \cite{micikevicius2018mixed}. In dense linear algebra, Haidar et al.\ used tensor cores inside mixed-precision iterative refinement to solve FP64 systems up to $4\times$ faster \cite{haidar2018harnessing}. Sparse workloads are harder to marry to dense matrix units; Zachariadis et al.\ accelerated general sparse matrix--matrix multiplication by locating dense sub-blocks and dispatching them to tensor cores \cite{zachariadis2020accelerating}, an idea philosophically related to the density dispatch used here, though aimed at a different computation and without any accuracy-sensitive training loop around it.
+
+\subsection{Batched Small-Matrix Solvers}
+
+ALS generates hundreds of thousands of independent $K \times K$ symmetric positive-definite solves per half-iteration, a workload profile studied under the heading of batched linear algebra. Abdelfattah et al.\ discussed the design space for factorizing millions of small matrices on GPUs, highlighting occupancy, register pressure, and memory-layout trade-offs \cite{abdelfattah2017factorization}. Vendor libraries expose batched Cholesky routines, but at the sizes needed here ($K \le 96$, tens of thousands of systems per launch) they lost to problem-specialized kernels, matching the experience reported in that literature. The solver built in Section~\ref{sec:method} derives its structure from the classical blocked right-looking factorization \cite{golub2013matrix}, reshaped around the shared-memory size and warp synchronization rules of one streaming multiprocessor.
+
+\subsection{The Gap}
+
+Table~\ref{tab:litgap} puts the reviewed works side by side. GPU ALS systems exist, and some are very good, but they all stay on FP32 CUDA cores. The tensor-core papers give fast dense and sparse kernels, but no training loop runs around those kernels and nobody checks the final model accuracy. The batched-solver papers tune the factorization alone, cut off from the pipeline that feeds it. The gap is therefore specific: no prior system trains explicit-feedback ALS on tensor cores with a density-adaptive precision dispatch and shows, against an equally optimized FP32 baseline under identical conditions, that the end-to-end accuracy cost is negligible. That combination is the contribution of this paper.
+
+\begin{table}[!t]
+\caption{Research Gap: Coverage of Key Dimensions by Representative Related Work}
+\label{tab:litgap}
+\centering
+\footnotesize
+\renewcommand{\arraystretch}{1.2}
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{lccccc}
+\toprule
+\textbf{Work} & \textbf{ALS/MF} & \textbf{GPU} & \textbf{Tensor} & \textbf{Sparse-} & \textbf{Accuracy} \\
+ & & & \textbf{cores} & \textbf{aware} & \textbf{check} \\
+\midrule
+Zhou et al.~\cite{zhou2008largescale}            & Yes & No  & No  & Yes & Yes \\
+Gemulla et al.~\cite{gemulla2011large}           & MF/SGD & No  & No  & Yes & Yes \\
+Yu et al.~\cite{yu2012scalable}                  & MF/CD  & No  & No  & Yes & Yes \\
+Tan et al.~\cite{tan2016faster}                  & Yes & Yes & No  & Yes & Yes \\
+Xie et al.~\cite{xie2017cumf}                    & MF/SGD & Yes & No  & Yes & Yes \\
+Gates et al.~\cite{gates2015accelerating}        & Yes & Yes & No  & Partial & Yes \\
+Chen et al.~\cite{chen2021bals}                  & Yes & Yes & No  & Yes & Yes \\
+Markidis et al.~\cite{markidis2018nvidia}        & No  & Yes & Yes & No  & Kernel \\
+Haidar et al.~\cite{haidar2018harnessing}        & No  & Yes & Yes & No  & Dense \\
+Zachariadis et al.~\cite{zachariadis2020accelerating} & No & Yes & Yes & Yes & Kernel \\
+Abdelfattah et al.~\cite{abdelfattah2017factorization} & No & Yes & No & No & Dense \\
+\midrule
+\textbf{APR-BALS (this work)} & \textbf{Yes} & \textbf{Yes} & \textbf{Yes} & \textbf{Yes} & \textbf{End-to-end} \\
+\bottomrule
+\end{tabular}
+\end{table}
